@@ -1,0 +1,141 @@
+name: Build Turnip A720
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: 'Branch, tag, atau commit Mesa'
+        default: 'main'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      NDK: android-ndk-r29
+      API: '34'          # API level compiler NDK
+      PLATFORM_SDK: '36' # Android 16
+      MESA_REF: ${{ inputs.mesa_ref }}
+
+    steps:
+      - name: Install alat build
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential flex bison glslang-tools ninja-build pkg-config python3-pip unzip
+          sudo python3 -m pip install --break-system-packages meson mako packaging pyyaml
+
+      - name: Download Android NDK
+        run: |
+          curl -fL --retry 3 -o ndk.zip "https://dl.google.com/android/repository/$NDK-linux.zip"
+          unzip -q ndk.zip && rm ndk.zip
+
+      - name: Download source Mesa
+        run: |
+          git init -q mesa
+          cd mesa
+          git remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
+          git fetch -q --depth=1 origin "$MESA_REF"
+          git checkout -q FETCH_HEAD
+          grep -q 'FD720' src/freedreno/common/freedreno_devices.py || {
+            echo "::error::Mesa '$MESA_REF' belum mendukung Adreno 720"; exit 1; }
+
+      - name: Patch deteksi UBWC (mencegah gambar rusak)
+        working-directory: mesa
+        run: |
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path("src/util/u_gralloc/u_gralloc_fallback.c")
+          s, n = re.subn(r"(hnd->handle->numInts >= 2) && hnd->handle->data\[hnd->handle->numFds\] == gmsm",
+                         r"\1", p.read_text())
+          p.write_text(s)
+          print("patch diterapkan" if n else "::warning::patch UBWC tidak cocok, dilewati")
+          PY
+
+      - name: Compile
+        run: |
+          BIN="$PWD/$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p hostbin
+          ln -s "$BIN/clang" hostbin/cc
+          ln -s "$BIN/clang++" hostbin/c++
+          export PATH="$PWD/hostbin:$BIN:$PATH"
+
+          cat > android.txt <<EOF
+          [binaries]
+          ar = '$BIN/llvm-ar'
+          c = '$BIN/aarch64-linux-android$API-clang'
+          cpp = ['$BIN/aarch64-linux-android$API-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
+          c_ld = '$BIN/ld.lld'
+          cpp_ld = '$BIN/ld.lld'
+          strip = '$BIN/llvm-strip'
+          pkg-config = ['env', 'PKG_CONFIG_LIBDIR=$BIN/pkg-config', '/usr/bin/pkg-config']
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          EOF
+
+          cat > native.txt <<EOF
+          [build_machine]
+          c = 'clang'
+          cpp = 'clang++'
+          ar = 'llvm-ar'
+          strip = 'llvm-strip'
+          c_ld = 'ld.lld'
+          cpp_ld = 'ld.lld'
+          system = 'linux'
+          cpu_family = 'x86_64'
+          cpu = 'x86_64'
+          endian = 'little'
+          EOF
+
+          meson setup build mesa \
+            --cross-file "$PWD/android.txt" \
+            --native-file "$PWD/native.txt" \
+            --prefix "$PWD/install" \
+            -Dbuildtype=release \
+            -Db_lto=false \
+            -Dstrip=true \
+            -Dplatforms=android \
+            -Dplatform-sdk-version="$PLATFORM_SDK" \
+            -Dandroid-stub=true \
+            -Dandroid-libbacktrace=disabled \
+            -Dvideo-codecs= \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dvulkan-beta=true \
+            -Dfreedreno-kmds=kgsl \
+            -Degl=disabled
+          ninja -C build install
+
+      - name: Siapkan paket AdrenoTools
+        run: |
+          mkdir package
+          cp install/lib/libvulkan_freedreno.so package/
+          VERSION=$(cat mesa/VERSION)
+          HASH=$(git -C mesa rev-parse --short HEAD)
+          cat > package/meta.json <<EOF
+          {
+            "schemaVersion": 1,
+            "name": "Turnip A720 $VERSION ($HASH)",
+            "description": "Turnip untuk Adreno 720, Android 16",
+            "author": "custom build",
+            "packageVersion": "1",
+            "vendor": "Mesa",
+            "driverVersion": "Mesa $VERSION",
+            "minApi": 28,
+            "libraryName": "libvulkan_freedreno.so"
+          }
+          EOF
+
+      - name: Upload hasil
+        uses: actions/upload-artifact@v4
+        with:
+          name: Turnip-A720
+          path: package/*
+          if-no-files-found: error
